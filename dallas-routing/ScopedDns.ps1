@@ -74,7 +74,9 @@ $temporary = Join-Path $DataDirectory ($marker + '.pending')
 foreach ($entry in $changed) {
     Set-DnsClientNrptRule -Name $entry.Name -NameServers $resolver
 }
-if ($newDomains.Count -gt 0) {
-    Add-DnsClientNrptRule -Namespace $newDomains -NameServers $resolver -DisplayName $label -Comment $marker | Out-Null
+# Windows NRPT rules support up to 50 namespaces per rule.
+for ($start = 0; $start -lt $newDomains.Count; $start += 50) {
+    $end = [Math]::Min($start + 49, $newDomains.Count - 1)
+    Add-DnsClientNrptRule -Namespace $newDomains[$start..$end] -NameServers $resolver -DisplayName $label -Comment $marker | Out-Null
 }
 Clear-DnsClientCache

@@ -203,21 +203,27 @@ internal sealed class DallasRouting : ServiceBase
                 string script;
                 using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("ScopedDns"))
                 using (var reader = new StreamReader(resource)) script = reader.ReadToEnd();
-                string command = "& {" + script + "} -Action " + action +
+                string command = "$ProgressPreference = 'SilentlyContinue'; " +
+                    "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding; try { & {" +
+                    script + "} -Action " + action +
                     " -DataDirectory '" + DataDir.Replace("'", "''") + "'";
                 if (action == "Apply" && namespaces != null && namespaces.Length > 0)
                     command += " -Namespaces @(" + String.Join(",", namespaces.Select(name => "'" + name + "'")) + ")";
+                command += "; exit 0 } catch { [Console]::Error.WriteLine(" +
+                    "$_.FullyQualifiedErrorId + ': ' + $_.Exception.Message); exit 1 }";
                 string payload = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
                 var result = Command(Path.Combine(SystemDir, @"WindowsPowerShell\v1.0\powershell.exe"),
-                    "-NoProfile -NonInteractive -EncodedCommand " + payload, 13000, null);
+                    "-NoProfile -NonInteractive -EncodedCommand " + payload, 13000, null, Encoding.UTF8);
                 if (result.ExitCode != 0)
                 {
                     string detail = Regex.Replace(result.Error ?? "", @"\s+", " ").Trim();
                     if (detail.Length > 650) detail = detail.Substring(0, 650);
                     WriteLog("DNS " + action + " [" + result.ExitCode + "] " + detail);
+                    string preview = detail.Length > 200 ? detail.Substring(0, 200) + "…" : detail;
                     throw new InvalidOperationException(
                         (action == "Apply" ? "Не удалось применить правила DNS Dallas" : "Не удалось восстановить правила DNS Dallas") +
-                        ". Код PowerShell: " + result.ExitCode + ". Подробности в routing.log.");
+                        ". Код PowerShell: " + result.ExitCode + "." +
+                        (preview.Length == 0 ? "" : " " + preview));
                 }
             }
             finally { mutex.ReleaseMutex(); }
@@ -391,7 +397,7 @@ internal sealed class DallasRouting : ServiceBase
 
     private static void WriteLog(string line)
     {
-        try { File.AppendAllText(Path.Combine(DataDir, "routing.log"), DateTimeOffset.Now.ToString("o") + " " + line + Environment.NewLine); }
+        try { File.AppendAllText(Path.Combine(DataDir, "routing.log"), DateTimeOffset.Now.ToString("o") + " " + line + Environment.NewLine, Encoding.UTF8); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }
@@ -1082,11 +1088,12 @@ internal sealed class DallasRouting : ServiceBase
         internal string Error;
     }
 
-    private static CommandResult Command(string executable, string args, int timeout, string input)
+    private static CommandResult Command(string executable, string args, int timeout, string input, Encoding encoding = null)
     {
         using (var process = Process.Start(new ProcessStartInfo(executable, args) {
             CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true,
-            RedirectStandardError = true, RedirectStandardInput = input != null
+            RedirectStandardError = true, RedirectStandardInput = input != null,
+            StandardOutputEncoding = encoding, StandardErrorEncoding = encoding
         }))
         {
             // Network probes wait on pool threads, so pipe readers must run independently.
