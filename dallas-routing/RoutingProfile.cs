@@ -213,7 +213,8 @@ internal sealed class RoutingProfile
         // The subscription's route rules, DNS settings, and scripts are never imported.
         var entries = new List<Dictionary<string, string>>();
         Dictionary<string, string> current = null;
-        bool inProxies = false, inReality = false;
+        bool inProxies = false;
+        string group = null;
         foreach (string line in yaml.Split('\n').Select(value => value.TrimEnd('\r')))
         {
             if (!inProxies)
@@ -227,7 +228,7 @@ internal sealed class RoutingProfile
             {
                 current = new Dictionary<string, string>(StringComparer.Ordinal);
                 entries.Add(current);
-                inReality = false;
+                group = null;
                 continue;
             }
             if (current == null) continue;
@@ -237,10 +238,19 @@ internal sealed class RoutingProfile
             string scalar = match.Groups[3].Value.Trim();
             if (match.Groups[1].Length == 4)
             {
-                inReality = key == "reality-opts";
+                group = key;
                 if (!new[] { "type", "server", "port", "uuid", "network", "tls", "servername", "client-fingerprint", "flow" }.Contains(key)) continue;
             }
-            else if (!inReality || (key != "public-key" && key != "short-id")) continue;
+            else if (group == "reality-opts")
+            {
+                if (key != "public-key" && key != "short-id") continue;
+            }
+            else if (group == "smux")
+            {
+                if (!new[] { "enabled", "protocol", "max-connections", "min-streams", "padding" }.Contains(key)) continue;
+                key = "smux-" + key;
+            }
+            else continue;
             if (scalar.Length >= 2 && (scalar[0] == '"' || scalar[0] == '\'') && scalar[scalar.Length - 1] == scalar[0])
                 scalar = scalar.Substring(1, scalar.Length - 2);
             if (current.ContainsKey(key)) throw new InvalidDataException("Подписка Dallas содержит дублирующий параметр.");
@@ -262,10 +272,27 @@ internal sealed class RoutingProfile
         var address = "vless://" + Uri.EscapeDataString(TextOption(node, "uuid", "")) + "@" + host + ":" +
             Uri.EscapeDataString(TextOption(node, "port", "")) + "?" +
             String.Join("&", fields.Select(item => item.Key + "=" + Uri.EscapeDataString(item.Value)));
-        return FromLink(address);
+        return FromVlessUri(new Uri(address), ReadClashMultiplex(node));
     }
 
-    private static RoutingProfile FromVlessUri(Uri uri)
+    private static Dictionary<string, object> ReadClashMultiplex(Dictionary<string, string> node)
+    {
+        if (TextOption(node, "smux-enabled", "false") != "true") return null;
+        string protocol = TextOption(node, "smux-protocol", "h2mux");
+        int maxConnections, minStreams;
+        bool padding;
+        if (protocol != "h2mux" ||
+            !Int32.TryParse(TextOption(node, "smux-max-connections", "1"), out maxConnections) || maxConnections < 1 || maxConnections > 16 ||
+            !Int32.TryParse(TextOption(node, "smux-min-streams", "4"), out minStreams) || minStreams < 1 || minStreams > 64 ||
+            !Boolean.TryParse(TextOption(node, "smux-padding", "false"), out padding))
+            throw new InvalidDataException("Подписка Dallas содержит неподдерживаемую настройку h2mux.");
+        return new Dictionary<string, object> {
+            { "enabled", true }, { "protocol", protocol }, { "max_connections", maxConnections },
+            { "min_streams", minStreams }, { "padding", padding }
+        };
+    }
+
+    private static RoutingProfile FromVlessUri(Uri uri, Dictionary<string, object> multiplex = null)
     {
         Guid uuid;
         if (uri.Scheme != "vless" ||
@@ -308,6 +335,7 @@ internal sealed class RoutingProfile
             } }
         };
         if (flow.Length != 0) vless.Add("flow", flow);
+        if (multiplex != null) vless.Add("multiplex", multiplex);
         var json = new JavaScriptSerializer { MaxJsonLength = 4000000 };
         using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("ProfileTemplate"))
         {

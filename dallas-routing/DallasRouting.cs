@@ -115,7 +115,7 @@ internal sealed class DallasRouting : ServiceBase
                 if (++intervals < 6) continue;
                 intervals = 0;
                 int doh = ProbeDoh(profile);
-                bool healthy = HasDallasExit();
+                bool healthy = HasDallasExit() || (!stopping.WaitOne(750) && HasDallasExit());
                 if (healthy)
                 {
                     SetStatus(StatusWithDoH(doh));
@@ -366,7 +366,7 @@ internal sealed class DallasRouting : ServiceBase
 
     private static string ProxyFlag(bool throughDallas)
     {
-        return throughDallas ? "--noproxy \"\" --proxy http://127.0.0.1:" + RoutingProfile.TestProxyPort : "--noproxy \"*\"";
+        return throughDallas ? "--noproxy none.invalid --proxy http://127.0.0.1:" + RoutingProfile.TestProxyPort : "--noproxy \"*\"";
     }
 
     private static bool Http(string url, string expectedLine, bool throughDallas = false)
@@ -870,44 +870,66 @@ internal sealed class DallasRouting : ServiceBase
         new[] {"GitHub", "https://github.com/"}
     };
 
-    private static string[] SiteStatuses(bool dallasActive)
+    private static string[] SiteStatuses(bool dallasActive, IProgress<Tuple<int, string>> updates = null)
     {
-        var args = new StringBuilder("--parallel --parallel-max 5 ");
-        var codes = new int[MonitoredSites.Length];
-        for (int i = 0; i < MonitoredSites.Length; i++)
+        var readings = new string[MonitoredSites.Length];
+        Action<int> check = i =>
         {
             string[] site = MonitoredSites[i];
-            if (!dallasActive && RequiresDallas(site[0])) continue;
-            bool throughDallas = dallasActive && RequiresDallas(site[0]);
-            if (i != 0) args.Append(" --next ");
-            args.Append(ProxyFlag(throughDallas)).Append(" -s -o NUL --max-filesize 262144 --connect-timeout 4 --max-time 6 -w ");
-            args.Append(Quote(i.ToString() + " %{http_code}\\n")).Append(" ").Append(Quote(site[1]));
-        }
-        var result = Command(Curl, args.ToString(), 30000, null);
-        foreach (string line in result.Output.Split('\n'))
-        {
-            var fields = line.Trim().Split(' ');
-            int index, code;
-            if (fields.Length == 2 && Int32.TryParse(fields[0], out index) &&
-                index >= 0 && index < codes.Length && Int32.TryParse(fields[1], out code))
-                codes[index] = code;
-        }
-        if (result.ExitCode == 2 && codes.All(code => code == 0))
-        {
-            Parallel.For(0, MonitoredSites.Length, new ParallelOptions { MaxDegreeOfParallelism = 5 }, i =>
+            bool throughDallas = RequiresDallas(site[0]);
+            readings[i] = site[0] + " — " +
+                (!dallasActive && throughDallas ? "Dallas выключен" : ProbeSite(site[1], throughDallas));
+            if (updates != null) updates.Report(Tuple.Create(i, readings[i]));
+        };
+        var sites = Enumerable.Range(0, MonitoredSites.Length);
+        Parallel.Invoke(
+            () => Parallel.ForEach(sites.Where(i => !RequiresDallas(MonitoredSites[i][0])),
+                new ParallelOptions { MaxDegreeOfParallelism = 3 }, check),
+            () =>
             {
-                string[] site = MonitoredSites[i];
-                bool requiresDallas = RequiresDallas(site[0]);
-                if (!dallasActive && requiresDallas) return;
-                var probe = Command(Curl, ProxyFlag(requiresDallas) + " -s -o NUL --max-filesize 262144 --connect-timeout 4 --max-time 6 -w \"%{http_code}\" "
-                    + Quote(site[1]), 7500, null);
-                Int32.TryParse(probe.Output.Trim(), out codes[i]);
+                foreach (int i in sites.Where(index => RequiresDallas(MonitoredSites[index][0])))
+                    check(i);
             });
+        return readings;
+    }
+
+    private static string ProbeSite(string url, bool throughDallas)
+    {
+        var args = ProxyFlag(throughDallas) +
+            " -s -L --max-redirs 4 -D - -o NUL --connect-timeout 5 --max-time 8 -w \"\\nDallasHttp=%{http_code}\\n\" " +
+            Quote(url);
+        string get = "-q --max-filesize 98304 " + args;
+        string first = throughDallas ? "-q -I " + args : get;
+        var probe = Command(Curl, first, 9500, null);
+        int code = ReadSiteCode(probe.Output);
+        if (code == 0 && throughDallas && (probe.ExitCode == 7 || probe.ExitCode == 28 || probe.ExitCode == 35 ||
+            probe.ExitCode == 52 || probe.ExitCode == 56 || probe.ExitCode == 124))
+        {
+            Thread.Sleep(500);
+            probe = Command(Curl, first, 9500, null);
+            code = ReadSiteCode(probe.Output);
         }
-        return MonitoredSites.Select((site, i) => site[0] + " — " +
-            (!dallasActive && RequiresDallas(site[0]) ? "Dallas выключен" :
-             codes[i] >= 200 && codes[i] < 400 ? "Работает · HTTP " + codes[i] :
-             codes[i] > 0 ? "HTTP " + codes[i] : "Нет ответа")).ToArray();
+        if (throughDallas && (code == 405 || code == 501))
+        {
+            probe = Command(Curl, get, 9500, null);
+            code = ReadSiteCode(probe.Output);
+        }
+        if (code >= 200 && code <= 299) return "Работает · HTTP " + code;
+        if (code >= 300 && code <= 399) return "Переадресация · HTTP " + code;
+        if (code == 403 && probe.Output.IndexOf("cf-mitigated: challenge", StringComparison.OrdinalIgnoreCase) >= 0)
+            return "Проверка браузера · HTTP 403";
+        if (code == 429) return "Лимит запросов · HTTP 429";
+        if (code == 498) return "Сайт отклонил проверку · HTTP 498";
+        if (code > 0) return "HTTP " + code;
+        if (probe.ExitCode == 28 || probe.ExitCode == 124) return "Таймаут";
+        if (probe.ExitCode == 35 || probe.ExitCode == 60) return "Сбой TLS";
+        return "Нет ответа";
+    }
+
+    private static int ReadSiteCode(string output)
+    {
+        var match = Regex.Match(output, @"(?m)^DallasHttp=(\d{3})\r?$");
+        return match.Success ? Int32.Parse(match.Groups[1].Value) : 0;
     }
 
     private static bool RequiresDallas(string site)
@@ -947,7 +969,8 @@ internal sealed class DallasRouting : ServiceBase
             icon.ContextMenuStrip = menu;
             icon.MouseClick += delegate(object sender, MouseEventArgs click) { if (click.Button == MouseButtons.Left) Toggle(); };
             icon.Visible = true;
-            timer.Tick += delegate { Refresh(); Sample(); };
+            timer.Tick += delegate { Refresh(); if (menu.Visible) Sample(); };
+            menu.Opening += delegate { Sample(); };
             timer.Start();
             Refresh();
             Sample();
@@ -968,10 +991,10 @@ internal sealed class DallasRouting : ServiceBase
             sampling = true;
             try
             {
-                string state = CurrentStatus();
-                bool active = ServiceStatus(Name) == ServiceControllerStatus.Running &&
-                    (state.StartsWith("Включено") || state.StartsWith("DoH Dallas:"));
-                string[] checks = await Task.Run(() => SiteStatuses(active));
+                bool active = ServiceStatus(Name) == ServiceControllerStatus.Running;
+                dashboard.Text = "Состояние сайтов · проверка";
+                var updates = new Progress<Tuple<int, string>>(item => readings[item.Item1].Text = item.Item2);
+                string[] checks = await Task.Run(() => SiteStatuses(active, updates));
                 for (int i = 0; i < readings.Length; i++) readings[i].Text = checks[i];
                 dashboard.Text = "Состояние сайтов · " + DateTime.Now.ToString("HH:mm:ss");
                 WriteDiagnosticCache(checks);
@@ -980,7 +1003,7 @@ internal sealed class DallasRouting : ServiceBase
             finally
             {
                 sampling = false;
-                nextSample = DateTime.UtcNow.AddSeconds(30);
+                nextSample = DateTime.UtcNow.AddSeconds(45);
             }
         }
 
@@ -1237,6 +1260,11 @@ internal sealed class DallasRouting : ServiceBase
                 return ProbeDoh(RoutingProfile.FromFile(args[1])) == 200 ? 0 : 1;
 #if SELF_TEST
             else if (args.Length == 1 && args[0] == "--self-test") return TestJobTree();
+            else if (args.Length == 1 && args[0] == "--dashboard-self-test")
+            {
+                Console.OutputEncoding = Encoding.UTF8;
+                Console.WriteLine(String.Join(Environment.NewLine, SiteStatuses(true)));
+            }
             else if (args.Length == 1 && args[0] == "--validate-link-stdin")
                 return Command(Engine, "check -c stdin", 8000, RoutingProfile.FromLink(Console.ReadLine()).ToJson()).ExitCode;
             else if (args.Length == 1 && args[0] == "--validate-clash-stdin")
