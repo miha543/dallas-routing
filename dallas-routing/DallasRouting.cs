@@ -923,6 +923,7 @@ internal sealed class DallasRouting : ServiceBase
         if (code > 0) return "HTTP " + code;
         if (probe.ExitCode == 28 || probe.ExitCode == 124) return "Таймаут";
         if (probe.ExitCode == 35 || probe.ExitCode == 60) return "Сбой TLS";
+        if (probe.ExitCode == 125) return "Сбой чтения результата проверки";
         return "Нет ответа";
     }
 
@@ -1088,8 +1089,11 @@ internal sealed class DallasRouting : ServiceBase
             RedirectStandardError = true, RedirectStandardInput = input != null
         }))
         {
-            var output = process.StandardOutput.ReadToEndAsync();
-            var errors = process.StandardError.ReadToEndAsync();
+            // Network probes wait on pool threads, so pipe readers must run independently.
+            var output = Task.Factory.StartNew(() => process.StandardOutput.ReadToEnd(), CancellationToken.None,
+                TaskCreationOptions.LongRunning, System.Threading.Tasks.TaskScheduler.Default);
+            var errors = Task.Factory.StartNew(() => process.StandardError.ReadToEnd(), CancellationToken.None,
+                TaskCreationOptions.LongRunning, System.Threading.Tasks.TaskScheduler.Default);
             if (input != null)
             {
                 process.StandardInput.WriteLine(input);
@@ -1100,9 +1104,10 @@ internal sealed class DallasRouting : ServiceBase
                 process.Kill();
                 return new CommandResult { ExitCode = 124, Output = "" };
             }
-            Task.WaitAll(new Task[] { output, errors }, 1000);
-            return new CommandResult { ExitCode = process.ExitCode, Output = output.IsCompleted ? output.Result : "",
-                Error = errors.IsCompleted ? errors.Result : "" };
+            if (!Task.WaitAll(new Task[] { output, errors }, 1000))
+                return new CommandResult { ExitCode = 125, Output = "",
+                    Error = "Diagnostic command output was not drained." };
+            return new CommandResult { ExitCode = process.ExitCode, Output = output.Result, Error = errors.Result };
         }
     }
 
