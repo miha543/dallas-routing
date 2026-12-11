@@ -55,15 +55,23 @@ $domains = if ($Namespaces) { $Namespaces } else { @(
 $rules = @(Get-DnsClientNrptRule)
 $newDomains = @()
 $changed = @()
+$conflicts = @()
 foreach ($domain in $domains) {
     $exact = @($rules | Where-Object { $domain -in @($_.Namespace) })
     if ($exact.Count -eq 0) { $newDomains += $domain; continue }
+    $otherResolvers = @($exact | Where-Object {
+        @($_.NameServers).Count -ne 1 -or [string]$_.NameServers -ne $resolver
+    })
+    if ($otherResolvers.Count -eq 0) { continue }
     if ($exact.Count -eq 1 -and @($exact[0].Namespace).Count -eq 1 -and $exact[0].DisplayName -eq 'DevProxy SmartDNS' -and
         @($exact[0].NameServers).Count -eq 1 -and $exact[0].NameServers -in @('127.0.0.1','::1')) {
         $changed += [pscustomobject]@{Name=$exact[0].Name;Servers=@($exact[0].NameServers | ForEach-Object { [string]$_ })}
         continue
     }
-    throw "Конфликт действующей политики DNS для $domain. Windows не переключена."
+    $conflicts += $domain
+}
+if ($conflicts.Count -eq @($domains).Count) {
+    throw "Все домены профиля заняты другими правилами DNS Windows. Первый конфликт: $($conflicts[0])."
 }
 $marker = [guid]::NewGuid().ToString('N')
 $journal = [pscustomobject]@{Marker=$marker;Changed=$changed}
@@ -80,3 +88,6 @@ for ($start = 0; $start -lt $newDomains.Count; $start += 50) {
     Add-DnsClientNrptRule -Namespace $newDomains[$start..$end] -NameServers $resolver -DisplayName $label -Comment $marker | Out-Null
 }
 Clear-DnsClientCache
+foreach ($domain in $conflicts) {
+    [Console]::WriteLine("DallasDnsConflict=$domain")
+}

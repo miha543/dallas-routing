@@ -36,6 +36,7 @@ internal sealed class DallasRouting : ServiceBase
     private static readonly string Executable = Path.Combine(AppDir, "DallasRouting.exe");
     private static readonly string ScopeSnapshot = Path.Combine(DataDir, "scoped-dns-before.json");
     private const string PolicyLock = @"Global\DallasRoutingDns";
+    private const string DnsApplyFailure = "Не удалось применить правила DNS Dallas";
     private static readonly TimeSpan FailureGrace = TimeSpan.FromMinutes(5);
     private static readonly Encoding Utf8 = new UTF8Encoding(false);
     private readonly ManualResetEvent stopping = new ManualResetEvent(false);
@@ -99,12 +100,12 @@ internal sealed class DallasRouting : ServiceBase
             if (!checks.All)
                 throw new InvalidOperationException("Возврат к прежней сети. " + checks.Description + ".");
 
-            ApplyDnsPolicy("Apply", false, profile.WindowsNamespaces);
+            var dnsConflicts = ApplyDnsPolicy("Apply", false, profile.WindowsNamespaces);
             if (stopping.WaitOne(0)) return;
             if (!HasDallasExit() ||
                 !DirectAvailable())
                 throw new InvalidOperationException("Повторная проверка не прошла. Восстановлены прежние правила.");
-            SetStatus(StatusWithDoH(checks.Smart));
+            SetStatus(StatusWithDoH(checks.Smart), dnsConflicts);
 
             int intervals = 0;
             var outage = new Stopwatch();
@@ -118,14 +119,14 @@ internal sealed class DallasRouting : ServiceBase
                 bool healthy = HasDallasExit() || (!stopping.WaitOne(750) && HasDallasExit());
                 if (healthy)
                 {
-                    SetStatus(StatusWithDoH(doh));
+                    SetStatus(StatusWithDoH(doh), dnsConflicts);
                     outage.Reset();
                     continue;
                 }
                 if (!outage.IsRunning) outage.Start();
                 if (outage.Elapsed >= FailureGrace)
                     throw new InvalidOperationException("Сбой Dallas длится пять минут. DoH и туннель отключены.");
-                SetStatus(String.Format("Выход VLESS Dallas не подтверждён. Сбой: {0:mm\\:ss}.", outage.Elapsed));
+                SetStatus(String.Format("Выход VLESS Dallas не подтверждён. Сбой: {0:mm\\:ss}.", outage.Elapsed), dnsConflicts);
             }
         }
         catch (Exception ex)
@@ -188,9 +189,9 @@ internal sealed class DallasRouting : ServiceBase
             adapter.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up);
     }
 
-    private static void ApplyDnsPolicy(string action, bool onlyIfStopped = false, string[] namespaces = null)
+    private static string[] ApplyDnsPolicy(string action, bool onlyIfStopped = false, string[] namespaces = null)
     {
-        if (action == "Restore" && !File.Exists(ScopeSnapshot)) return;
+        if (action == "Restore" && !File.Exists(ScopeSnapshot)) return new string[0];
         using (var mutex = new Mutex(false, PolicyLock))
         {
             bool owns;
@@ -199,7 +200,7 @@ internal sealed class DallasRouting : ServiceBase
             if (!owns) throw new InvalidOperationException("DNS Dallas уже обрабатывается.");
             try
             {
-                if (onlyIfStopped && ServiceStatus(Name) != ServiceControllerStatus.Stopped) return;
+                if (onlyIfStopped && ServiceStatus(Name) != ServiceControllerStatus.Stopped) return new string[0];
                 string script;
                 using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("ScopedDns"))
                 using (var reader = new StreamReader(resource)) script = reader.ReadToEnd();
@@ -221,10 +222,14 @@ internal sealed class DallasRouting : ServiceBase
                     WriteLog("DNS " + action + " [" + result.ExitCode + "] " + detail);
                     string preview = detail.Length > 200 ? detail.Substring(0, 200) + "…" : detail;
                     throw new InvalidOperationException(
-                        (action == "Apply" ? "Не удалось применить правила DNS Dallas" : "Не удалось восстановить правила DNS Dallas") +
+                        (action == "Apply" ? DnsApplyFailure : "Не удалось восстановить правила DNS Dallas") +
                         ". Код PowerShell: " + result.ExitCode + "." +
                         (preview.Length == 0 ? "" : " " + preview));
                 }
+                var conflicts = Regex.Matches(result.Output, @"(?m)^DallasDnsConflict=(\.?[A-Za-z0-9][-A-Za-z0-9.]+)\r?$")
+                    .Cast<Match>().Select(match => match.Groups[1].Value).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                if (conflicts.Length > 0) WriteLog("Сторонние правила DNS: " + String.Join(", ", conflicts));
+                return conflicts;
             }
             finally { mutex.ReleaseMutex(); }
         }
@@ -384,9 +389,20 @@ internal sealed class DallasRouting : ServiceBase
         return expectedLine == null || result.Output.Split('\n').Any(line => line.Trim() == expectedLine);
     }
 
-    private static void SetStatus(string status)
+    private static void SetStatus(string status, string[] dnsConflicts = null)
     {
-        using (var key = Registry.LocalMachine.CreateSubKey(RegistryPath)) key.SetValue("Status", status);
+        dnsConflicts = dnsConflicts ?? new string[0];
+        if (dnsConflicts.Length > 0)
+        {
+            var domains = dnsConflicts.Select(domain => domain.TrimStart('.')).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            status += " Стороннее правило DNS для " + String.Join(", ", domains.Take(2)) +
+                (domains.Length > 2 ? " и ещё " + (domains.Length - 2) : "") + ".";
+        }
+        using (var key = Registry.LocalMachine.CreateSubKey(RegistryPath))
+        {
+            key.SetValue("DnsConflicts", dnsConflicts, RegistryValueKind.MultiString);
+            key.SetValue("Status", status);
+        }
     }
 
     private static string CurrentStatus()
@@ -669,6 +685,8 @@ internal sealed class DallasRouting : ServiceBase
             throw new InvalidOperationException("Сначала выключите Dallas из трея.");
 
         bool fromSetupFile = !String.Equals(Application.ExecutablePath, Executable, StringComparison.OrdinalIgnoreCase);
+        bool restartAfterDnsFailure = existed && !wasRunning && fromSetupFile && trayUser != null &&
+            CurrentStatus().StartsWith(DnsApplyFailure, StringComparison.Ordinal);
         CreatePrivateDirectory();
         if (Directory.Exists(AppDir)) EnsureRealDirectory(AppDir);
         if (File.Exists(Executable)) EnsureRealDirectory(Executable);
@@ -715,11 +733,11 @@ internal sealed class DallasRouting : ServiceBase
             SetStatus("Выключено. Служба установлена.");
             RecordLegacySetup();
             if (trayUser == null && !allowRestart) RegisterTray();
-            if (wasRunning) SetServiceRunning(true);
+            if (wasRunning || restartAfterDnsFailure) SetServiceRunning(true);
         }
         catch
         {
-            if (existed && serviceStopped && ServiceStatus(Name) != ServiceControllerStatus.Stopped)
+            if (existed && (serviceStopped || restartAfterDnsFailure) && ServiceStatus(Name) != ServiceControllerStatus.Stopped)
                 SetServiceRunning(false);
             if (!existed && Installed(Name))
             {
@@ -879,12 +897,23 @@ internal sealed class DallasRouting : ServiceBase
     private static string[] SiteStatuses(bool dallasActive, IProgress<Tuple<int, string>> updates = null)
     {
         var readings = new string[MonitoredSites.Length];
+        string[] dnsConflicts = new string[0];
+        if (dallasActive)
+        {
+            using (var key = Registry.LocalMachine.OpenSubKey(RegistryPath))
+                if (key != null) dnsConflicts = (string[])key.GetValue("DnsConflicts", dnsConflicts);
+        }
         Action<int> check = i =>
         {
             string[] site = MonitoredSites[i];
             bool throughDallas = RequiresDallas(site[0]);
+            string host = new Uri(site[1]).Host;
+            bool retainedDns = throughDallas && dnsConflicts.Any(domain => domain.StartsWith(".", StringComparison.Ordinal)
+                ? host.EndsWith(domain, StringComparison.OrdinalIgnoreCase)
+                : String.Equals(host, domain, StringComparison.OrdinalIgnoreCase));
             readings[i] = site[0] + " — " +
-                (!dallasActive && throughDallas ? "Dallas выключен" : ProbeSite(site[1], throughDallas));
+                (!dallasActive && throughDallas ? "Dallas выключен" :
+                    (retainedDns ? "Стороннее правило DNS · " : "") + ProbeSite(site[1], throughDallas && !retainedDns));
             if (updates != null) updates.Report(Tuple.Create(i, readings[i]));
         };
         var sites = Enumerable.Range(0, MonitoredSites.Length);
