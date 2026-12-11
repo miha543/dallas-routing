@@ -8,6 +8,22 @@ $ErrorActionPreference = 'Stop'
 $snapshot = Join-Path $DataDirectory 'scoped-dns-before.json'
 $resolver = '127.0.0.2'
 $label = 'Dallas Routing scoped DNS'
+$localPolicy = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig'
+$groupPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig'
+
+function Test-MutableLocalRule($rule) {
+    $name = [string]$rule.Name
+    if ($name -notmatch '^\{[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}\}$' -or
+        $rule.DnsSecEnabled -or $rule.DnsSecValidationRequired -or $rule.DnsSecQueryIPsecRequired -or
+        $rule.DirectAccessEnabled -or $rule.DirectAccessQueryIPsecRequired -or $rule.IPsecCARestriction -or
+        @($rule.NameServers).Count -eq 0) { return $false }
+    return (Test-Path -LiteralPath (Join-Path $localPolicy $name)) -and
+        !(Test-Path -LiteralPath (Join-Path $groupPolicy $name))
+}
+
+function Get-RuleServers($rule) {
+    $rule.NameServers | ForEach-Object { [string]$_ }
+}
 
 function Get-SavedNameServers($entry) {
     $servers = foreach ($value in @($entry.Servers)) {
@@ -32,6 +48,17 @@ if ($Action -eq 'Restore') {
             Remove-DnsClientNrptRule -Name $rule.Name -Force -ErrorAction Stop
             continue
         }
+        foreach ($entry in @($previous.LocalChanges | Where-Object Name -eq $rule.Name)) {
+            if (!(Test-MutableLocalRule $rule) -or [string]$rule.DisplayName -cne $entry.DisplayName -or
+                [string]$rule.Comment -cne $entry.Comment -or
+                (($rule.Namespace | Sort-Object) -join '|') -ne (($entry.DuringNamespaces | Sort-Object) -join '|') -or
+                ((Get-RuleServers $rule) -join '|') -ne ($entry.DuringServers -join '|')) { continue }
+            if ($entry.Split) {
+                Set-DnsClientNrptRule -Name $rule.Name -Namespace ([string[]]$entry.Namespaces) | Out-Null
+            } else {
+                Set-DnsClientNrptRule -Name $rule.Name -NameServers ([string[]]$entry.Servers) | Out-Null
+            }
+        }
         foreach ($entry in @($previous.Changed | Where-Object Name -eq $rule.Name)) {
             if ($rule.DisplayName -eq 'DevProxy SmartDNS' -and @($rule.NameServers).Count -eq 1 -and $rule.NameServers -eq $resolver) {
                 Set-DnsClientNrptRule -Name $rule.Name -NameServers @(Get-SavedNameServers $entry)
@@ -53,34 +80,65 @@ $domains = if ($Namespaces) { $Namespaces } else { @(
     'antigravity.google','cloudcode-pa.googleapis.com','businessaicode.googleapis.com'
 ) }
 $rules = @(Get-DnsClientNrptRule)
-$newDomains = @()
-$changed = @()
+$policyNamespaces = @()
+if (Test-Path -LiteralPath $groupPolicy) {
+    $policyNamespaces = @(Get-ChildItem -LiteralPath $groupPolicy | ForEach-Object {
+        (Get-ItemProperty -LiteralPath $_.PSPath).Name
+    } | Where-Object { $_ })
+}
+$managed = @()
 $conflicts = @()
 foreach ($domain in $domains) {
-    $exact = @($rules | Where-Object { $domain -in @($_.Namespace) })
-    if ($exact.Count -eq 0) { $newDomains += $domain; continue }
-    $otherResolvers = @($exact | Where-Object {
-        @($_.NameServers).Count -ne 1 -or [string]$_.NameServers -ne $resolver
+    $policyMatch = @($policyNamespaces | Where-Object {
+        $_ -eq '.' -or $_ -eq $domain -or
+        ($_.StartsWith('.') -and $domain.EndsWith($_, [StringComparison]::OrdinalIgnoreCase))
     })
-    if ($otherResolvers.Count -eq 0) { continue }
-    if ($exact.Count -eq 1 -and @($exact[0].Namespace).Count -eq 1 -and $exact[0].DisplayName -eq 'DevProxy SmartDNS' -and
-        @($exact[0].NameServers).Count -eq 1 -and $exact[0].NameServers -in @('127.0.0.1','::1')) {
-        $changed += [pscustomobject]@{Name=$exact[0].Name;Servers=@($exact[0].NameServers | ForEach-Object { [string]$_ })}
-        continue
-    }
-    $conflicts += $domain
+    $blocked = @($rules | Where-Object {
+        $domain -in @($_.Namespace) -and
+        ((Get-RuleServers $_) -join '|') -ne $resolver -and
+        !(Test-MutableLocalRule $_)
+    })
+    if ($policyMatch.Count -gt 0 -or $blocked.Count -gt 0) { $conflicts += $domain }
+    else { $managed += $domain }
 }
-if ($conflicts.Count -eq @($domains).Count) {
+if ($managed.Count -eq 0) {
     throw "Все домены профиля заняты другими правилами DNS Windows. Первый конфликт: $($conflicts[0])."
 }
+
+$localChanges = @()
+$alreadyCovered = @()
+foreach ($rule in $rules) {
+    $matching = @($rule.Namespace | Where-Object { $_ -in $managed })
+    if ($matching.Count -eq 0) { continue }
+    $servers = @(Get-RuleServers $rule)
+    if (($servers -join '|') -eq $resolver) { $alreadyCovered += $matching; continue }
+    $remaining = @($rule.Namespace | Where-Object { $_ -notin $managed })
+    $split = $remaining.Count -gt 0
+    if (!$split) { $alreadyCovered += $matching }
+    $localChanges += [pscustomobject]@{
+        Name = $rule.Name
+        DisplayName = [string]$rule.DisplayName
+        Comment = [string]$rule.Comment
+        Namespaces = @($rule.Namespace)
+        Servers = $servers
+        DuringNamespaces = if ($split) { $remaining } else { @($rule.Namespace) }
+        DuringServers = if ($split) { $servers } else { @($resolver) }
+        Split = $split
+    }
+}
+$newDomains = @($managed | Where-Object { $_ -notin $alreadyCovered })
 $marker = [guid]::NewGuid().ToString('N')
-$journal = [pscustomobject]@{Marker=$marker;Changed=$changed}
+$journal = [pscustomobject]@{Marker=$marker;LocalChanges=$localChanges}
 $temporary = Join-Path $DataDirectory ($marker + '.pending')
 [IO.File]::WriteAllText($temporary,($journal | ConvertTo-Json -Depth 4),[Text.UTF8Encoding]::new($false))
 [IO.File]::Move($temporary,$snapshot)
 
-foreach ($entry in $changed) {
-    Set-DnsClientNrptRule -Name $entry.Name -NameServers $resolver
+foreach ($entry in $localChanges) {
+    if ($entry.Split) {
+        Set-DnsClientNrptRule -Name $entry.Name -Namespace ([string[]]$entry.DuringNamespaces) | Out-Null
+    } else {
+        Set-DnsClientNrptRule -Name $entry.Name -NameServers $resolver | Out-Null
+    }
 }
 # Windows NRPT rules support up to 50 namespaces per rule.
 for ($start = 0; $start -lt $newDomains.Count; $start += 50) {
