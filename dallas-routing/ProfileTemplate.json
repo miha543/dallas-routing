@@ -1,0 +1,257 @@
+{
+  "log": {
+    "level": "error"
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "interface_name": "Dallas Tunnel",
+      "address": [
+        "172.19.0.1/30",
+        "fdfe:dcba:9876::1/126"
+      ],
+      "mtu": 1400,
+      "stack": "system",
+      "auto_route": true,
+      "strict_route": false,
+      "dns_mode": "disabled",
+      "route_address": [
+        "198.18.0.0/15",
+        "2001:2::/48"
+      ]
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "vless",
+      "tag": "dallas-vless"
+    }
+  ],
+  "dns": {
+    "servers": [
+      {
+        "type": "local",
+        "tag": "router-dns"
+      },
+      {
+        "type": "https",
+        "tag": "dallas-egress-dns",
+        "server": "1.1.1.1",
+        "server_port": 443,
+        "path": "/dns-query",
+        "tls": {
+          "enabled": true,
+          "server_name": "cloudflare-dns.com"
+        },
+        "detour": "dallas-vless"
+      },
+      {
+        "type": "fakeip",
+        "tag": "fakeip-dns",
+        "inet4_range": "198.18.0.0/15",
+        "inet6_range": "2001:2::/48"
+      }
+    ],
+    "rules": [
+      {
+        "rule_set": [
+          "dallas-direct",
+          "dallas-zapret"
+        ],
+        "action": "route",
+        "server": "router-dns"
+      },
+      {
+        "rule_set": [
+          "dallas-windows-scope"
+        ],
+        "query_type": [
+          "A",
+          "AAAA"
+        ],
+        "action": "route",
+        "server": "fakeip-dns"
+      },
+      {
+        "rule_set": [
+          "dallas-windows-scope"
+        ],
+        "action": "route",
+        "server": "dallas-egress-dns"
+      }
+    ],
+    "final": "router-dns"
+  },
+  "route": {
+    "auto_detect_interface": true,
+    "default_domain_resolver": "router-dns",
+    "final": "direct",
+    "rule_set": [
+      {
+        "type": "inline",
+        "tag": "dallas-direct",
+        "rules": [
+          {
+            "domain_suffix": [
+              "ya.ru",
+              "yandex.ru",
+              "gosuslugi.ru",
+              "nalog.gov.ru",
+              "mos.ru",
+              "sberbank.ru",
+              "sber.ru",
+              "tbank.ru",
+              "tinkoff.ru",
+              "vtb.ru",
+              "alfabank.ru",
+              "nspk.ru",
+              "vk.com",
+              "vk.ru",
+              "mail.ru",
+              "ozon.ru",
+              "wildberries.ru",
+              "wb.ru",
+              "wbbasket.ru",
+              "rutube.ru",
+              "kinopoisk.ru",
+              "ru",
+              "su",
+              "xn--p1ai",
+              "telegram.org",
+              "t.me",
+              "telegra.ph",
+              "reddit.com",
+              "redditstatic.com",
+              "redd.it",
+              "github.com",
+              "githubusercontent.com",
+              "githubassets.com"
+            ]
+          },
+          {
+            "domain": [
+              "www.gstatic.com",
+              "fonts.googleapis.com",
+              "chromewebstore.google.com"
+            ]
+          }
+        ]
+      },
+      {
+        "type": "inline",
+        "tag": "dallas-zapret",
+        "rules": [
+          {
+            "domain_suffix": [
+              "discord.com",
+              "discord.gg",
+              "discordapp.com",
+              "discordapp.net",
+              "discord.media",
+              "youtube.com",
+              "youtu.be",
+              "googlevideo.com",
+              "ytimg.com"
+            ]
+          },
+          {
+            "domain": [
+              "youtubei.googleapis.com",
+              "youtube.googleapis.com"
+            ]
+          }
+        ]
+      },
+      {
+        "type": "inline",
+        "tag": "dallas-windows-scope",
+        "rules": [
+          {
+            "domain": [
+              "gemini.google.com",
+              "gemini.google",
+              "bard.google.com",
+              "aistudio.google.com",
+              "ai.google.dev",
+              "generativelanguage.googleapis.com",
+              "accounts.google.com",
+              "apis.google.com",
+              "notebooklm.google.com",
+              "alkalicore-pa.clients6.google.com",
+              "waa-pa.clients6.google.com",
+              "cloudcode-pa.googleapis.com",
+              "businessaicode.googleapis.com",
+              "labs.google",
+              "labs.google.com",
+              "jules.google.com",
+              "flow.google.com",
+              "ai.google"
+            ]
+          },
+          {
+            "domain_suffix": [
+              "chatgpt.com",
+              "openai.com",
+              "oaistatic.com",
+              "oaiusercontent.com",
+              "claude.ai",
+              "claude.com",
+              "anthropic.com",
+              "x.com",
+              "twitter.com",
+              "twimg.com",
+              "instagram.com",
+              "cdninstagram.com",
+              "grok.com",
+              "grokusercontent.com",
+              "antigravity.google",
+              "perplexity.ai",
+              "poe.com",
+              "character.ai",
+              "huggingface.co",
+              "civitai.com",
+              "midjourney.com",
+              "suno.com",
+              "elevenlabs.io",
+              "runwayml.com",
+              "notebooklm.google",
+              "googlelabs.com"
+            ]
+          }
+        ]
+      }
+    ],
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "rule_set": [
+          "dallas-direct",
+          "dallas-zapret"
+        ],
+        "action": "route",
+        "outbound": "direct"
+      },
+      {
+        "domain": [
+          "www.cloudflare.com"
+        ],
+        "action": "route",
+        "outbound": "dallas-vless"
+      },
+      {
+        "rule_set": [
+          "dallas-windows-scope"
+        ],
+        "action": "route",
+        "outbound": "dallas-vless"
+      }
+    ]
+  }
+}

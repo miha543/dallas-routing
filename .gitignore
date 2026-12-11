@@ -1,0 +1,7 @@
+*.exe
+*.pfx
+*.key
+profile.json
+*.pending
+*.rollback
+/out/
